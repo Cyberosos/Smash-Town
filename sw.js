@@ -1,5 +1,5 @@
 // Smash Town offline support: keeps the app working without internet.
-const CACHE = 'smash-town-v24';
+const CACHE = 'smash-town-v25';
 // Music recordings are big and never change, so they live in their own cache that survives app updates.
 const AUDIO = 'smash-town-audio-v1';
 const FILES = ['./', './index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png', './icon-maskable-512.png', './apple-touch-icon.png', './stream.wav'];

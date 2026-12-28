@@ -934,64 +934,94 @@ function applyLevels(){
   if(!E)return;var c=E.c;
   Object.keys(MIX).forEach(function(id){var l=MIX[id],lvl=l.on?l.vol:0;if(id==='birds'&&(E.night||E.dusk))lvl*=E.night?.8:.9;if(id==='wind')lvl*=E.night?.7:1;
     E.bus[id].gain.setTargetAtTime(lvl,c.currentTime,.4);if(E.wet&&E.wet[id])E.wet[id].gain.setTargetAtTime(lvl,c.currentTime,.4)});
-  if(REC.on)REC.sync();
+  if(E.playing)REC.prepare();
 }
 /* ---------- recorded garden for the background ----------
    Making the music live needs steady processor time, and some phones slow a background app
    down so much that it crackles. While the app is hidden we play recordings of the same
    layers instead (audio/*.webm), and go back to live music when it is opened again. */
-var REC={on:false,want:false,url:{},els:{},fader:null,
+var IDLE=.001; /* recordings idle at an inaudible level while the app is open, so nothing has to start once it is hidden */
+var REC={on:false,url:{},els:{},fader:null,watch:null,
+  layer:function(n){return n.split('-')[0]},
   name:function(id){return id==='music'||id==='birds'?id+'-'+E.mode:id},
   wanted:function(){var o={};Object.keys(MIX).forEach(function(id){var l=MIX[id];if(l.on&&l.vol>0)o[REC.name(id)]=Math.min(1,l.vol*(id==='wind'&&E.night?.7:1))});return o},
   load:function(n){
     if(!REC.url[n])REC.url[n]=fetch('audio/'+n+'.webm').then(function(r){if(!r.ok)throw new Error(n);return r.blob()}).then(function(b){return URL.createObjectURL(b)}).catch(function(e){delete REC.url[n];throw e});
     return REC.url[n];
   },
-  preload:function(){if(E&&E.playing)Object.keys(REC.wanted()).forEach(function(n){REC.load(n).catch(function(){})})},
-  play:function(n){
-    return REC.load(n).then(function(u){
-      var a=REC.els[n];if(!a){a=REC.els[n]=new Audio(u);a.loop=true;a.volume=0;a._to=0}
-      return a.paused?a.play():null;
+  running:function(n){var x=REC.els[n];return !!(x&&!x.paused&&x._ok)},
+  /* get the right recordings running; retire ones no longer needed, but never before their replacement runs */
+  prepare:function(){
+    if(!E||!E.playing)return;
+    var w=REC.wanted();
+    Object.keys(w).forEach(function(n){
+      if(REC.running(n)||REC.els[n]&&REC.els[n]._busy)return;
+      REC.load(n).then(function(u){
+        if(!E.playing)return;
+        var x=REC.els[n];if(!x){x=REC.els[n]=new Audio(u);x.loop=true;x.volume=IDLE;x._to=IDLE}
+        x._busy=true;
+        return Promise.resolve(x.play()).then(function(){x._busy=false;x._ok=true;if(!E.playing){x.pause();return}REC.levels();if(document.hidden&&!REC.gaveUp)REC.enter()},function(e){x._busy=false;x._ok=false});
+      }).catch(function(){});
     });
+    REC.levels();
+  },
+  levels:function(){
+    var w=E&&E.playing?REC.wanted():{},live={};
+    Object.keys(w).forEach(function(n){live[REC.layer(n)]=REC.running(n)});
+    Object.keys(REC.els).forEach(function(n){var x=REC.els[n],l=REC.layer(n);
+      if(w[n]){x._to=REC.on?w[n]:IDLE;x._end=false}
+      else if(live[l]===false&&REC.on&&!x.paused){x._end=false} /* keep the old one until the new one runs */
+      else{x._to=0;x._end=true}
+    });
+    REC.fade();
   },
   fade:function(){
     clearInterval(REC.fader);var last=performance.now();
     REC.fader=setInterval(function(){
       var now=performance.now(),d=(now-last)/1500,busy=false;last=now;
-      Object.keys(REC.els).forEach(function(n){var a=REC.els[n],g=a._to-a.volume;
-        if(Math.abs(g)>.001){a.volume=Math.max(0,Math.min(1,a.volume+(g>0?Math.min(g,d):Math.max(g,-d))));busy=true}
-        else if(!a._to&&!a.paused)a.pause()});
+      Object.keys(REC.els).forEach(function(n){var x=REC.els[n],g=x._to-x.volume;
+        if(Math.abs(g)>.0005){x.volume=Math.max(0,Math.min(1,x.volume+(g>0?Math.min(g,d):Math.max(g,-d))));busy=true}
+        else if(x._end&&!x.paused)x.pause()});
       if(!busy)clearInterval(REC.fader);
     },60);
   },
-  sync:function(){
-    var w=REC.on?REC.wanted():{};
-    Object.keys(REC.els).forEach(function(n){REC.els[n]._to=w[n]||0});
-    Object.keys(w).forEach(function(n){if(!REC.els[n]||REC.els[n].paused)REC.play(n).then(function(){if(REC.on&&REC.wanted()[n]){REC.els[n]._to=REC.wanted()[n];REC.fade()}}).catch(function(){})});
-    REC.fade();
-  },
-  /* app hidden: start the recordings first, and only then rest the live engine */
+  /* app hidden: hand over only if every recording is already running, otherwise the live music carries on */
   enter:function(){
-    if(!E||!E.playing||REC.on||REC.want)return;REC.want=true;
-    Promise.all(Object.keys(REC.wanted()).map(REC.play)).then(function(){
-      if(!REC.want||!E.playing){REC.want=false;REC.sync();return}
-      REC.on=true;E.rest();REC.sync();
-    }).catch(function(){REC.want=false;REC.sync()}); /* no recording available: live music simply carries on */
+    if(!E||!E.playing||REC.on)return;
+    var w=REC.wanted(),names=Object.keys(w);
+    if(!names.length||!names.every(REC.running)){REC.prepare();return}
+    REC.on=true;
+    names.forEach(function(n){var x=REC.els[n];x._to=w[n];x._end=false;x.volume=w[n]*.6}); /* audible at once: timers are slow while hidden */
+    REC.fade();E.rest();
+    /* make sure they are really moving; if the browser stopped them, go back to live music */
+    clearInterval(REC.watch);var pos={},bad=0;
+    REC.watch=setInterval(function(){
+      if(!REC.on||!E.playing){clearInterval(REC.watch);return}
+      var ns=Object.keys(REC.wanted()).filter(function(n){return REC.els[n]}),stuck=ns.length&&ns.every(function(n){var x=REC.els[n],same=x.paused||pos[n]===x.currentTime;pos[n]=x.currentTime;return same});
+      bad=stuck?bad+1:0;
+      if(bad===1)ns.forEach(function(n){var x=REC.els[n];if(x.paused)Promise.resolve(x.play()).catch(function(){})});
+      if(bad>=2){clearInterval(REC.watch);REC.gaveUp=true;REC.leave()}
+    },1500);
   },
-  leave:function(){REC.want=false;var was=REC.on;REC.on=false;if(E)REC.sync();if(was&&E&&E.playing)E.start()}
+  leave:function(){
+    clearInterval(REC.watch);var was=REC.on;REC.on=false;
+    if(was&&E&&E.playing)E.start();
+    REC.prepare();REC.levels();
+  }
 };
 window.GardenMusic={
   start:function(){
     try{
       if(!E){E=new Engine();applyLevels()}
       if(!E.playing)E.start();
-      if(document.hidden)REC.enter();else setTimeout(REC.preload,4000);
+      setTimeout(REC.prepare,document.hidden?0:1500);
+      if(document.hidden)REC.enter();
       clearInterval(modeT);modeT=setInterval(function(){var m=timeMode();if(E&&m!==E.mode)E.setMode(m)},30000);
       return true;
     }catch(e){return false}
   },
   stop:function(){if(E&&E.playing)E.stop();REC.leave();clearInterval(modeT)},
-  background:function(on){if(on)REC.enter();else REC.leave()},
+  background:function(on){REC.gaveUp=false;if(on)REC.enter();else REC.leave()},
   playing:function(){return !!(E&&E.playing)},
   timeMode:timeMode,
   setMix:function(m){if(!m)return;Object.keys(MIX).forEach(function(id){var s=m[id];if(s){MIX[id].on=!!s.on;if(typeof s.vol==='number')MIX[id].vol=Math.max(0,Math.min(1,s.vol))}});applyLevels()}
