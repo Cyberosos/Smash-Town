@@ -1,5 +1,7 @@
 // Smash Town offline support: keeps the app working without internet.
-const CACHE = 'smash-town-v23';
+const CACHE = 'smash-town-v24';
+// Music recordings are big and never change, so they live in their own cache that survives app updates.
+const AUDIO = 'smash-town-audio-v1';
 const FILES = ['./', './index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png', './icon-maskable-512.png', './apple-touch-icon.png', './stream.wav'];
 
 self.addEventListener('install', e => {
@@ -7,12 +9,19 @@ self.addEventListener('install', e => {
 });
 
 self.addEventListener('activate', e => {
-  e.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(k => k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim()));
+  e.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(k => k !== CACHE && k !== AUDIO).map(k => caches.delete(k)))).then(() => self.clients.claim()));
 });
 
 self.addEventListener('fetch', e => {
   if (e.request.method !== 'GET') return;
   const url = new URL(e.request.url);
+  if (url.origin === location.origin && url.pathname.includes('/audio/')) {
+    e.respondWith(caches.open(AUDIO).then(c => c.match(e.request).then(hit => hit || fetch(e.request).then(res => {
+      if (res.status === 200) c.put(e.request, res.clone());
+      return res;
+    }))));
+    return;
+  }
   // App pages: try the network first so updates arrive, fall back to the saved copy offline.
   if (e.request.mode === 'navigate' || url.origin === location.origin) {
     e.respondWith(

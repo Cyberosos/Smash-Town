@@ -894,6 +894,12 @@ Engine.prototype.stop=function(){
   this.master.gain.cancelScheduledValues(c.currentTime);this.master.gain.setValueAtTime(this.master.gain.value,c.currentTime);this.master.gain.linearRampToValueAtTime(0,c.currentTime+1.2);
   clearInterval(this.timer);setTimeout(function(){if(!self.playing){c.suspend();bgAudio(false)}},1400);
 };
+/* silence the live engine without ending the session (recordings take over) */
+Engine.prototype.rest=function(){
+  var c=this.c,t=c.currentTime;clearInterval(this.timer);
+  this.master.gain.cancelScheduledValues(t);this.master.gain.setValueAtTime(this.master.gain.value,t);this.master.gain.linearRampToValueAtTime(0,t+1.5);
+  setTimeout(function(){if(REC.on)c.suspend()},1700);
+};
 /* a quiet media track keeps Chrome playing the garden when the screen is off,
    and puts play/pause controls in the notification shade */
 var bgEl=null;
@@ -928,17 +934,64 @@ function applyLevels(){
   if(!E)return;var c=E.c;
   Object.keys(MIX).forEach(function(id){var l=MIX[id],lvl=l.on?l.vol:0;if(id==='birds'&&(E.night||E.dusk))lvl*=E.night?.8:.9;if(id==='wind')lvl*=E.night?.7:1;
     E.bus[id].gain.setTargetAtTime(lvl,c.currentTime,.4);if(E.wet&&E.wet[id])E.wet[id].gain.setTargetAtTime(lvl,c.currentTime,.4)});
+  if(REC.on)REC.sync();
 }
+/* ---------- recorded garden for the background ----------
+   Making the music live needs steady processor time, and some phones slow a background app
+   down so much that it crackles. While the app is hidden we play recordings of the same
+   layers instead (audio/*.webm), and go back to live music when it is opened again. */
+var REC={on:false,want:false,url:{},els:{},fader:null,
+  name:function(id){return id==='music'||id==='birds'?id+'-'+E.mode:id},
+  wanted:function(){var o={};Object.keys(MIX).forEach(function(id){var l=MIX[id];if(l.on&&l.vol>0)o[REC.name(id)]=Math.min(1,l.vol*(id==='wind'&&E.night?.7:1))});return o},
+  load:function(n){
+    if(!REC.url[n])REC.url[n]=fetch('audio/'+n+'.webm').then(function(r){if(!r.ok)throw new Error(n);return r.blob()}).then(function(b){return URL.createObjectURL(b)}).catch(function(e){delete REC.url[n];throw e});
+    return REC.url[n];
+  },
+  preload:function(){if(E&&E.playing)Object.keys(REC.wanted()).forEach(function(n){REC.load(n).catch(function(){})})},
+  play:function(n){
+    return REC.load(n).then(function(u){
+      var a=REC.els[n];if(!a){a=REC.els[n]=new Audio(u);a.loop=true;a.volume=0;a._to=0}
+      return a.paused?a.play():null;
+    });
+  },
+  fade:function(){
+    clearInterval(REC.fader);var last=performance.now();
+    REC.fader=setInterval(function(){
+      var now=performance.now(),d=(now-last)/1500,busy=false;last=now;
+      Object.keys(REC.els).forEach(function(n){var a=REC.els[n],g=a._to-a.volume;
+        if(Math.abs(g)>.001){a.volume=Math.max(0,Math.min(1,a.volume+(g>0?Math.min(g,d):Math.max(g,-d))));busy=true}
+        else if(!a._to&&!a.paused)a.pause()});
+      if(!busy)clearInterval(REC.fader);
+    },60);
+  },
+  sync:function(){
+    var w=REC.on?REC.wanted():{};
+    Object.keys(REC.els).forEach(function(n){REC.els[n]._to=w[n]||0});
+    Object.keys(w).forEach(function(n){if(!REC.els[n]||REC.els[n].paused)REC.play(n).then(function(){if(REC.on&&REC.wanted()[n]){REC.els[n]._to=REC.wanted()[n];REC.fade()}}).catch(function(){})});
+    REC.fade();
+  },
+  /* app hidden: start the recordings first, and only then rest the live engine */
+  enter:function(){
+    if(!E||!E.playing||REC.on||REC.want)return;REC.want=true;
+    Promise.all(Object.keys(REC.wanted()).map(REC.play)).then(function(){
+      if(!REC.want||!E.playing){REC.want=false;REC.sync();return}
+      REC.on=true;E.rest();REC.sync();
+    }).catch(function(){REC.want=false;REC.sync()}); /* no recording available: live music simply carries on */
+  },
+  leave:function(){REC.want=false;var was=REC.on;REC.on=false;if(E)REC.sync();if(was&&E&&E.playing)E.start()}
+};
 window.GardenMusic={
   start:function(){
     try{
       if(!E){E=new Engine();applyLevels()}
       if(!E.playing)E.start();
+      if(document.hidden)REC.enter();else setTimeout(REC.preload,4000);
       clearInterval(modeT);modeT=setInterval(function(){var m=timeMode();if(E&&m!==E.mode)E.setMode(m)},30000);
       return true;
     }catch(e){return false}
   },
-  stop:function(){if(E&&E.playing)E.stop();clearInterval(modeT)},
+  stop:function(){if(E&&E.playing)E.stop();REC.leave();clearInterval(modeT)},
+  background:function(on){if(on)REC.enter();else REC.leave()},
   playing:function(){return !!(E&&E.playing)},
   timeMode:timeMode,
   setMix:function(m){if(!m)return;Object.keys(MIX).forEach(function(id){var s=m[id];if(s){MIX[id].on=!!s.on;if(typeof s.vol==='number')MIX[id].vol=Math.max(0,Math.min(1,s.vol))}});applyLevels()}
@@ -1785,8 +1838,9 @@ setInterval(function(){
 document.addEventListener('keydown',function(e){if(e.key==='Escape'){if(!$('musicSheet').hidden)$('musicSheet').hidden=true;if(!$('sheet').hidden)closeSheet();if(!$('timer').hidden)closeTimer();if(!$('monthEnd').hidden){$('monthEnd').hidden=true;render()}}});
 document.addEventListener('visibilitychange',function(){
   var G=window.GardenMusic;
+  if(G&&document.visibilityState==='visible')G.background(false);
   if(document.visibilityState==='visible'){if(syncSeries())persist();render();checkMonth(townItems());if(S.music&&G&&musicArmed&&!G.playing())G.start()}
-  else if(G&&S.bgPlay===false)G.stop();
+  else if(G){if(S.bgPlay===false)G.stop();else G.background(true)}
 });
 /* play/pause from the notification shade or lock screen */
 window.onGardenRemote=function(on){
